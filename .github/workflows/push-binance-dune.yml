@@ -2,8 +2,8 @@ name: Push Binance fair price to Dune
 
 on:
   schedule:
-    # 06:00 UTC daily (11:30 AM IST): yesterday's Binance trade files are published by then.
-    - cron: "00 6 * * *"
+    # 08:00 UTC daily (1:30 PM IST): yesterday's Binance trade files are published by then.
+    - cron: "0 8 * * *"
   workflow_dispatch: {}   # allow manual runs from the Actions tab
 
 permissions:
@@ -20,8 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # Schedule runs often start hours after 06:00 UTC. A manual dispatch around
-      # 09:30 UTC (3:00 PM IST) must win: a later schedule for that same day does no work.
+      # Schedule runs often start hours after 08:00 UTC. A manual dispatch around
+      # 11:30 UTC (5:00 PM IST) must win: a later schedule for that same day does no work.
       - name: Guard scheduled run against a duplicate run
         id: guard
         env:
@@ -37,16 +37,16 @@ jobs:
             exit 0
           fi
 
-          # Report day is the half-open window [latest 06:00 UTC at or before this
-          # run's start, next 06:00 UTC). 02:00 UTC still belongs to the previous
-          # 06:00 window. A start of exactly 06:00:00 UTC opens the new window.
+          # Report day is the half-open window [latest 08:00 UTC at or before this
+          # run's start, next 08:00 UTC). 02:00 UTC still belongs to the previous
+          # 08:00 window. A start of exactly 08:00:00 UTC opens the new window.
           now_epoch=$(date -u +%s)
           utc_date=$(date -u -d "@${now_epoch}" +%Y-%m-%d)
-          today_06=$(date -u -d "${utc_date} 06:00:00 UTC" +%s)
-          if [ "${now_epoch}" -ge "${today_06}" ]; then
-            window_start_epoch=${today_06}
+          today_08=$(date -u -d "${utc_date} 08:00:00 UTC" +%s)
+          if [ "${now_epoch}" -ge "${today_08}" ]; then
+            window_start_epoch=${today_08}
           else
-            window_start_epoch=$((today_06 - 86400))
+            window_start_epoch=$((today_08 - 86400))
           fi
           window_end_epoch=$((window_start_epoch + 86400))
           window_start=$(date -u -d "@${window_start_epoch}" +%Y-%m-%dT%H:%M:%SZ)
