@@ -3,7 +3,7 @@ name: Push Binance fair price to Dune
 on:
   schedule:
     # 06:00 UTC daily: yesterday's Binance trade files are published by then.
-    - cron: "37 1 * * *"
+    - cron: "00 6 * * *"
   workflow_dispatch: {}   # allow manual runs from the Actions tab
 
 # Never let two runs overlap.
