@@ -5,7 +5,7 @@ on:
     # :00 is GitHub's most congested cron slot — scheduled runs get delayed
     # or dropped there under load. An off-peak, non-multiple-of-5 minute is
     # far more reliable.
-    - cron: '17 12 * * *'
+    - cron: '0 13 * * *'
   workflow_dispatch:  # Allow manual trigger
 permissions:
   contents: write  # lets the job push the report image to the world-report-charts branch
