@@ -2,9 +2,13 @@ name: Push Binance fair price to Dune
 
 on:
   schedule:
-    # 06:00 UTC daily: yesterday's Binance trade files are published by then.
+    # 06:00 UTC daily (11:30 AM IST): yesterday's Binance trade files are published by then.
     - cron: "00 6 * * *"
   workflow_dispatch: {}   # allow manual runs from the Actions tab
+
+permissions:
+  contents: read
+  actions: read     # lets the duplicate guard list this workflow's runs
 
 # Never let two runs overlap.
 concurrency:
@@ -16,18 +20,132 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      # Schedule runs often start hours after 06:00 UTC. A manual dispatch around
+      # 09:30 UTC (3:00 PM IST) must win: a later schedule for that same day does no work.
+      - name: Guard scheduled run against a duplicate run
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" != "schedule" ]; then
+            echo "Proceeding: trigger is '${EVENT_NAME}'. The duplicate guard applies only to schedule runs, so this run is not blocked."
+            echo "::notice title=Duplicate guard::Proceeding. Trigger ${EVENT_NAME} is never blocked."
+            echo "proceed=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Report day is the half-open window [latest 06:00 UTC at or before this
+          # run's start, next 06:00 UTC). 02:00 UTC still belongs to the previous
+          # 06:00 window. A start of exactly 06:00:00 UTC opens the new window.
+          now_epoch=$(date -u +%s)
+          utc_date=$(date -u -d "@${now_epoch}" +%Y-%m-%d)
+          today_06=$(date -u -d "${utc_date} 06:00:00 UTC" +%s)
+          if [ "${now_epoch}" -ge "${today_06}" ]; then
+            window_start_epoch=${today_06}
+          else
+            window_start_epoch=$((today_06 - 86400))
+          fi
+          window_end_epoch=$((window_start_epoch + 86400))
+          window_start=$(date -u -d "@${window_start_epoch}" +%Y-%m-%dT%H:%M:%SZ)
+          window_end=$(date -u -d "@${window_end_epoch}" +%Y-%m-%dT%H:%M:%SZ)
+          started_at=$(date -u -d "@${now_epoch}" +%Y-%m-%dT%H:%M:%SZ)
+
+          echo "Scheduled run ${GITHUB_RUN_ID} started at ${started_at}."
+          echo "Report day window: [${window_start}, ${window_end})."
+
+          if ! pages=$(gh api --paginate --slurp --method GET \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -f per_page=100 \
+            -f "created=>=${window_start}" \
+            "/repos/${GITHUB_REPOSITORY}/actions/workflows/push-binance-dune.yml/runs"); then
+            echo "Failed to list workflow runs for the duplicate guard. Stopping without running the script or pushing, so a duplicate run cannot happen. Dispatch the workflow manually if today still needs a run."
+            exit 1
+          fi
+
+          # Queued / in-progress runs may still post. waiting, pending, and requested
+          # are the other non-terminal states. Failed, cancelled, skipped, and
+          # timed-out runs did not publish, so they do not block this one.
+          classified=$(jq \
+            --argjson start "${window_start_epoch}" \
+            --argjson end "${window_end_epoch}" \
+            --arg self "${GITHUB_RUN_ID}" \
+            --arg repo "${GITHUB_REPOSITORY}" \
+            '
+            def epoch:
+              sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601;
+            def blocking:
+              .status == "queued"
+              or .status == "in_progress"
+              or .status == "waiting"
+              or .status == "pending"
+              or .status == "requested"
+              or (.status == "completed" and .conclusion == "success");
+            def row:
+              {
+                id,
+                url: (.html_url // "https://github.com/\($repo)/actions/runs/\(.id)"),
+                event,
+                status,
+                conclusion: (.conclusion // "none"),
+                created_at
+              };
+            (if type == "array" then . else [.] end) as $pages
+            | (
+                [
+                  $pages[].workflow_runs[]?
+                  | select((.id | tostring) != $self)
+                  | (.created_at | epoch) as $t
+                  | select($t >= $start and $t < $end)
+                ]
+                | unique_by(.id)
+              ) as $others
+            | {
+                blocking: [$others[] | select(blocking) | row] | sort_by(.created_at),
+                ignored: [$others[] | select(blocking | not) | row] | sort_by(.created_at)
+              }
+            ' <<< "${pages}")
+
+          blocking_count=$(jq '.blocking | length' <<< "${classified}")
+          ignored_count=$(jq '.ignored | length' <<< "${classified}")
+
+          if [ "${ignored_count}" -gt 0 ]; then
+            echo "Not blocking on ${ignored_count} earlier run(s) in this window (they are not queued, in progress, or successful):"
+            jq -r '.ignored[] | "  run \(.id) (\(.url)) event=\(.event) status=\(.status) conclusion=\(.conclusion) created_at=\(.created_at)"' <<< "${classified}"
+          fi
+
+          if [ "${blocking_count}" -gt 0 ]; then
+            echo "Skipping: report day [${window_start}, ${window_end}) already has ${blocking_count} other queued, in-progress, or successful run(s). The script will not run and nothing will be pushed."
+            jq -r '.blocking[] | "  blocking run \(.id) (\(.url)) event=\(.event) status=\(.status) conclusion=\(.conclusion) created_at=\(.created_at)"' <<< "${classified}"
+            notice=$(jq -r '[.blocking[] | "run \(.id) \(.url)"] | join("; ")' <<< "${classified}")
+            echo "::notice title=Duplicate run skipped::${notice}"
+            echo "proceed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "Proceeding: no other queued, in-progress, or successful run in report day [${window_start}, ${window_end})."
+          echo "::notice title=Duplicate guard::Proceeding. No covering run in ${window_start} .. ${window_end}."
+          echo "proceed=true" >> "${GITHUB_OUTPUT}"
+
       - name: Checkout
+        if: ${{ steps.guard.outputs.proceed == 'true' }}
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: ${{ steps.guard.outputs.proceed == 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install numpy
+        if: ${{ steps.guard.outputs.proceed == 'true' }}
         run: pip install numpy
 
       - name: Build yesterday's fair prices and push to Dune
+        if: ${{ steps.guard.outputs.proceed == 'true' }}
         working-directory: binance-dune-pusher
         env:
           DUNE_API_KEY: ${{ secrets.DUNE_API_KEY }}
