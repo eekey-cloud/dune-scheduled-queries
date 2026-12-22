@@ -2,7 +2,7 @@
 """
 World daily metrics for Slack, sent as one image.
 
-1. Pulls 3 Dune queries: trades & volume (+ top 10 markets), oracle cost, fee streams
+1. Pulls 3 Dune queries: trades & volume (+ top 20 markets), oracle cost, fee streams
 2. Draws one PNG: charts/world_report.png
 3. Pushes the PNG to the world-report-charts branch of this (public) repo; the branch is replaced every run
 4. Posts it to Slack with the incoming webhook, using the raw.githubusercontent.com link
@@ -41,7 +41,7 @@ logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)  # hide har
 DUNE_API_KEY = os.getenv("DUNE_API_KEY_FRONTEND")
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_JANUS")
 
-TRADES_VOL_QUERY_ID = 7838619   # trades_* , volume_* , top_10_events_yesterday
+TRADES_VOL_QUERY_ID = 7838619   # trades_* , volume_* , top_20_events_yesterday
 ORACLE_QUERY_ID     = 7838666   # oracle_cost_*
 FEES_QUERY_ID       = 7842592   # one row per stream: dflow / phantom / janusfi_protocol
 
@@ -95,14 +95,20 @@ def metric(row, now_key, prev_key, pct_key):
     return now, before, (f0(p) if p not in (None, "") else pct(now, before))
 
 
+TOP_N = 20  # the right-hand list has room for 20 rows
 MARKET_RE = re.compile(r"\s*(.+?)\s*\[\$([\d,]+(?:\.\d+)?)\]\s*(?:,|$)")
 
 
 def parse_markets(s):
     """'BTC Up or Down - 5 Minutes [$917,195], Chelsea vs Aston Villa [$12,718], ...' -> [(name, volume), ...],
-    biggest first, at most 10. It splits on the [$...] amounts, not on commas, so a comma inside a name is fine."""
+    biggest first, at most TOP_N. It splits on the [$...] amounts, not on commas, so a comma inside a name is fine."""
     rows = [(m.group(1), f0(m.group(2).replace(",", ""))) for m in MARKET_RE.finditer(s or "")]
-    return sorted(rows, key=lambda r: -r[1])[:10]
+    return sorted(rows, key=lambda r: -r[1])[:TOP_N]
+
+
+def markets_column(row):
+    """The query's top_<N>_events_yesterday column, whatever N is (it was 10, now 20)."""
+    return next((v for k, v in row.items() if re.fullmatch(r"top_\d+_events_yesterday", k)), None)
 
 
 def build_data(tv, orc, fee):
@@ -111,7 +117,7 @@ def build_data(tv, orc, fee):
     fees = lambda stream: metric(fee.get(stream, {}), "fees_yesterday", "fees_day_before", "fees_pct_change")
     return {
         "day": day.strftime("%b %d"), "prev": prev.strftime("%b %d"), "long_day": day.strftime("%A, %B %d, %Y"),
-        "markets": parse_markets(tv.get("top_10_events_yesterday")),
+        "markets": parse_markets(markets_column(tv)),
         "metrics": {
             "Volume": metric(tv, "volume_yesterday", "volume_day_before", "volume_pct_change"),
             "Trades": metric(tv, "trades_yesterday", "trades_day_before", "trades_pct_change"),
@@ -125,8 +131,8 @@ def build_data(tv, orc, fee):
 
 # ============================== look ==============================
 DPI = 150
-MARKETS_H = 3.8           # height of the "Top markets" card along the bottom
-LIFT = MARKETS_H + .2     # sections 1-3 sit this much higher than on the old 10-inch page
+MOVED_H = 3.6             # height of the "What moved" card along the bottom
+LIFT = MOVED_H + .2       # the cards above it sit this much higher than on the old 10-inch page
 W, H = 18, 10 + LIFT      # inches; the page is drawn in inch coordinates
 
 BG_DEEP, BG_GLOW, BG_TINT = "#070B16", "#17213F", "#1A1335"
@@ -137,6 +143,7 @@ UP, DOWN, ACCENT = "#5EE3A1", "#FF8098", "#8B7BFF"
 ACTIVITY = {"Volume": ACCENT, "Trades": "#5ED3B3", "Oracle Cost": "#FFD36E"}
 FEES = {"DFlow Fees": ACCENT, "Phantom Fees": "#F48FB8", "JanusFi P Fees": "#FFB86B"}
 LOWER_IS_BETTER = {"Oracle Cost"}  # a drop here is good news, so it shows in green
+KINDS = {"Up or Down": ACCENT, "Matches": "#5ED3B3", "Other": "#FFB86B"}  # market kind, read from its name
 
 FONT_DIR = Path(__file__).with_name("fonts")
 FONT_URL = "https://raw.githubusercontent.com/google/fonts/main/ofl/barlow/Barlow-{}.ttf"
@@ -346,70 +353,102 @@ def section_fees(p, d, x0, y0, w, h):
         p.text(c_share, y, f"{s_prev}  →  {s_now}", 11, TEXT, "semibold", ha="right", va="center")
 
 
-def section_moved(p, d, x0, y0, w, h):
-    """3. Every metric's % change, biggest rise first."""
-    m = d["metrics"]
-    p.card(x0, y0, w, h)
-    rows = sorted(m, key=lambda n: -(m[n][2] or 0))
-    p.section_title(x0, y0 + h, 3, "What moved", f"Change vs {d['prev']}, biggest rise first. "
-                    "Green = good news (for oracle cost, a drop is good).", 62)
-    zero, half = x0 + w / 2 + .1, w / 2 - 1.0
-    biggest = max(abs(m[n][2] or 0) for n in rows) or 1
-    first, last = y0 + h - 1.6, y0 + .5
-    pitch = (first - last) / max(1, len(rows) - 1)
-    p.ax.plot([zero, zero], [last - .3, first + .22], color=FAINT, lw=1, alpha=.6, zorder=2)
-    for i, n in enumerate(rows):
-        y, (today, prev, ch) = first - i * pitch, m[n]
-        c = UP if good(n, ch) else DOWN
-        p.text(x0 + .3, y + .2, n, 12, TEXT, "semibold", va="center")
-        p.text(x0 + w - .3, y + .2, f"{fmt(n, prev)}  →  {fmt(n, today)}", 10, MUTED, ha="right", va="center")
-        p.rbox(x0 + .3, y - .22, w - .6, .12, .06, fc=TRACK, z=1, alpha=.5)
-        if ch is not None:
-            tip = zero + half * ch / biggest
-            p.bar(zero, tip, y - .16, .2, c)
-            p.text(tip + (.1 if ch >= 0 else -.1), y - .16, sign(ch), 11, c, "bold",
-                   ha="left" if ch >= 0 else "right", va="center")
+def kind(name):
+    """Kind of market, from its name: 'X Up or Down - 5 Minutes', 'A vs B', or anything else."""
+    s = name.lower()
+    return "Up or Down" if "up or down" in s else "Matches" if re.search(r"\bvs\b", s) else "Other"
 
 
 def section_markets(p, d, x0, y0, w, h):
-    """4. Yesterday's 10 biggest markets by volume, in two columns of 5 (1-5 left, 6-10 right)."""
+    """3. Yesterday's biggest markets: one strip of the day's volume by kind of market, then one row per market.
+    Returns True when the #1 bar is cut to fit (it is more than twice #2), so the footer can say so."""
     mk, vol = d["markets"], d["metrics"]["Volume"][0]
     p.card(x0, y0, w, h)
     top = y0 + h
     if not mk:
-        p.section_title(x0, top, 4, "Top markets", f"No market data for {d['day']} in the query result.", 200)
-        return
-    note = f"Biggest markets by volume on {d['day']}."
-    if vol:
-        note += (f" {mk[0][0]} brings {mk[0][1] / vol * 100:.1f}% of all volume;"
-                 f" the top {len(mk)} together {sum(v for _, v in mk) / vol * 100:.1f}%.")
-    p.section_title(x0, top, 4, "Top markets", note, 200)
+        p.section_title(x0, top, 3, "Top markets", f"No market data for {d['day']} in the query result.", 62)
+        return False
+    tot = sum(v for _, v in mk)
+    note = f"The {len(mk)} biggest markets on {d['day']}" + (f" hold {tot / vol * 100:.1f}% of all volume." if vol else ".")
+    p.section_title(x0, top, 3, f"Top {len(mk)} markets", note, 62)
 
-    gap = .6
-    col_w = (w - .6 - gap) / 2
-    biggest = mk[0][1] or 1  # all bars on one scale
-    yh = top - 1.35
-    p.ax.plot([x0 + .3 + col_w + gap / 2] * 2, [y0 + .3, yh + .1], color=TRACK, lw=1, zorder=1)
+    # strip = all of the day's volume, split by kind of market; the grey end is volume outside these markets
+    L0, L1, ys = x0 + .3, x0 + w - .3, top - 1.42
+    whole = max(vol, tot) or 1
+    parts = [(k, c, sum(v for n, v in mk if kind(n) == k)) for k, c in KINDS.items()]
+    parts = [t for t in parts if t[2] > 0] + [("Rest of volume", FAINT, max(vol - tot, 0))]
+    x = L0
+    for _, c, v in parts:
+        seg = (L1 - L0) * v / whole
+        if seg > 0:
+            p.rbox(x + .012, ys - .11, max(seg - .024, .01), .22, min(.06, max(seg / 2 - .012, .005)), fc=c, z=3)
+        x += seg
+    lx = L0 + .05
+    for k, c, v in parts:
+        if v > 0:
+            p.glow_dot(lx, ys - .4, .04, c)
+            t = p.text(lx + .12, ys - .4, f"{k}  {v / whole * 100:.1f}%", 9.5, MUTED, va="center")
+            lx += .12 + p.width(t) + .32
+
+    # one row per market; bars share one scale, except a runaway #1, whose bar is cut (the // marks)
+    c_rank, c_dot, c_name = x0 + .5, x0 + .66, x0 + .8
+    b0, b1, c_val, c_share = x0 + 3.3, x0 + 4.35, x0 + 5.15, x0 + w - .3
+    cut = len(mk) > 1 and mk[0][1] > 2 * mk[1][1]
+    scale = (mk[1][1] / .85 if cut else mk[0][1]) or 1
+    yh = ys - .82
+    for cx, lab, ha in ((c_rank, "#", "right"), (c_name, "market", "left"), (c_val, d["day"], "right"),
+                        (c_share, "share", "right")):
+        p.text(cx, yh, lab, 9, FAINT, ha=ha, va="center")
+    first = yh - .34
+    pitch = min(.36, (first - (y0 + .3)) / max(1, len(mk) - 1))
+    for i, (name, v) in enumerate(mk):
+        y, c = first - i * pitch, KINDS[kind(name)]
+        p.ax.plot([x0 + .3, x0 + w - .3], [y + pitch / 2, y + pitch / 2], color=TRACK, lw=.8, zorder=1)
+        p.text(c_rank, y, str(i + 1), 9.5, FAINT, "semibold", ha="right", va="center")
+        p.glow_dot(c_dot, y, .035, c)
+        p.text_fit(c_name, y, name, b0 - c_name - .15, 11, TEXT, "semibold", va="center")
+        p.rbox(b0, y - .05, b1 - b0, .1, .05, fc=TRACK, z=2)
+        if v > 0:
+            p.bar(b0, b0 + (b1 - b0) * min(v / scale, 1), y, .1, c, z=3)
+        if i == 0 and cut:
+            for dx in (0, .06):
+                xm = b0 + (b1 - b0) * .8 + dx
+                p.ax.plot([xm - .025, xm + .025], [y - .09, y + .09], color=CARD, lw=2, zorder=4,
+                          solid_capstyle="butt")
+        p.text(c_val, y, money(v), 11, TEXT, "semibold", ha="right", va="center")
+        p.text(c_share, y, f"{v / vol * 100:.1f}%" if vol else "–", 10, MUTED, ha="right", va="center")
+    return cut
+
+
+def section_moved(p, d, x0, y0, w, h):
+    """4. Every metric's % change, biggest rise first: 1-3 on the left, 4-6 on the right, all on one scale."""
+    m = d["metrics"]
+    p.card(x0, y0, w, h)
+    rows = sorted(m, key=lambda n: -(m[n][2] or 0))
+    top = y0 + h
+    p.section_title(x0, top, 4, "What moved", f"Change vs {d['prev']}, biggest rise first (left column, then right). "
+                    "Green = good news (for oracle cost, a drop is good).", 200)
+    gap, per_col = .8, (len(rows) + 1) // 2
+    cw = (w - .6 - gap) / 2
+    biggest = max(abs(m[n][2] or 0) for n in rows) or 1
+    first, pitch = top - 1.45, .78
+    last = first - (per_col - 1) * pitch
+    p.ax.plot([x0 + .3 + cw + gap / 2] * 2, [y0 + .3, first + .3], color=TRACK, lw=1, zorder=1)
     for col in range(2):
-        x = x0 + .3 + col * (col_w + gap)
-        c_val, c_share = x + col_w - 1.25, x + col_w
-        b0, b1 = x + 3.6, x + col_w - 2.25
-        p.text(c_val, yh, d["day"], 9, FAINT, ha="right", va="center")
-        p.text(c_share, yh, "share of volume", 9, FAINT, ha="right", va="center")
-        for i in range(5):
-            k = col * 5 + i
-            if k >= len(mk):
-                break
-            name, v = mk[k]
-            y = yh - .42 - i * .42
-            p.ax.plot([x, x + col_w], [y + .21, y + .21], color=TRACK, lw=1, zorder=1)
-            p.text(x + .22, y, str(k + 1), 11, FAINT, "semibold", ha="right", va="center")
-            p.text_fit(x + .42, y, name, 3.0, 12, TEXT, "semibold", va="center")
-            p.rbox(b0, y - .06, b1 - b0, .12, .06, fc=TRACK, z=2)
-            if v > 0:
-                p.bar(b0, b0 + (b1 - b0) * v / biggest, y, .12, ACCENT, z=3)
-            p.text(c_val, y, money(v), 12, TEXT, "semibold", ha="right", va="center")
-            p.text(c_share, y, f"{v / vol * 100:.1f}%" if vol else "–", 11, MUTED, ha="right", va="center")
+        cx = x0 + .3 + col * (cw + gap)
+        zero, half = cx + cw / 2, cw / 2 - .9
+        p.ax.plot([zero, zero], [last - .3, first + .05], color=FAINT, lw=1, alpha=.6, zorder=2)
+        for i, n in enumerate(rows[col * per_col:(col + 1) * per_col]):
+            y, (today, prev, ch) = first - i * pitch, m[n]
+            c = UP if good(n, ch) else DOWN
+            p.text(cx, y + .2, n, 12, TEXT, "semibold", va="center")
+            p.text(cx + cw, y + .2, f"{fmt(n, prev)}  →  {fmt(n, today)}", 10, MUTED, ha="right", va="center")
+            p.rbox(cx, y - .22, cw, .12, .06, fc=TRACK, z=1, alpha=.5)
+            if ch is not None:
+                tip = zero + half * ch / biggest
+                p.bar(zero, tip, y - .16, .2, c)
+                p.text(tip + (.1 if ch >= 0 else -.1), y - .16, sign(ch), 11, c, "bold",
+                       ha="left" if ch >= 0 else "right", va="center")
 
 
 def render(d, path=OUT):
@@ -420,10 +459,12 @@ def render(d, path=OUT):
     p.text(vs.get_position()[0] + p.width(vs) + .35, 9.45 + LIFT, "World Daily Metrics", 14, FAINT, "medium")
     section_activity(p, d, .3, 5.15 + LIFT, 11.0, 3.85)
     section_fees(p, d, .3, .45 + LIFT, 11.0, 4.5)
-    section_moved(p, d, 11.5, .45 + LIFT, 6.2, 8.55)
-    section_markets(p, d, .3, .45, 17.4, MARKETS_H)
-    p.text(.35, .2, f"All changes are vs {d['prev']}. In each activity tile, both days use the same scale.",
-           9, FAINT, va="center")
+    cut = section_markets(p, d, 11.5, .45 + LIFT, 6.2, 8.55)
+    section_moved(p, d, .3, .45, 17.4, MOVED_H)
+    foot = f"All changes are vs {d['prev']}. In each activity tile, both days use the same scale."
+    if cut:
+        foot += " In Top markets all bars share one scale, except #1, which is cut to fit (//)."
+    p.text(.35, .2, foot, 9, FAINT, va="center")
     return p.save(path)
 
 
