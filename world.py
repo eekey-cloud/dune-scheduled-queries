@@ -2,7 +2,7 @@
 """
 World daily metrics for Slack, sent as one image.
 
-1. Pulls 3 Dune queries: trades & volume, oracle cost, fee streams
+1. Pulls 3 Dune queries: trades & volume (+ top 10 markets), oracle cost, fee streams
 2. Draws one PNG: charts/world_report.png
 3. Pushes the PNG to the world-report-charts branch of this (public) repo; the branch is replaced every run
 4. Posts it to Slack with the incoming webhook, using the raw.githubusercontent.com link
@@ -15,6 +15,7 @@ pip install dune-client python-dotenv requests matplotlib numpy
 
 import logging
 import os
+import re
 import subprocess
 import textwrap
 import time
@@ -40,7 +41,7 @@ logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)  # hide har
 DUNE_API_KEY = os.getenv("DUNE_API_KEY_FRONTEND")
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_JANUS")
 
-TRADES_VOL_QUERY_ID = 7838619   # trades_* , volume_*
+TRADES_VOL_QUERY_ID = 7838619   # trades_* , volume_* , top_10_events_yesterday
 ORACLE_QUERY_ID     = 7838666   # oracle_cost_*
 FEES_QUERY_ID       = 7842592   # one row per stream: dflow / phantom / janusfi_protocol
 
@@ -94,12 +95,23 @@ def metric(row, now_key, prev_key, pct_key):
     return now, before, (f0(p) if p not in (None, "") else pct(now, before))
 
 
+MARKET_RE = re.compile(r"\s*(.+?)\s*\[\$([\d,]+(?:\.\d+)?)\]\s*(?:,|$)")
+
+
+def parse_markets(s):
+    """'BTC Up or Down - 5 Minutes [$917,195], Chelsea vs Aston Villa [$12,718], ...' -> [(name, volume), ...],
+    biggest first, at most 10. It splits on the [$...] amounts, not on commas, so a comma inside a name is fine."""
+    rows = [(m.group(1), f0(m.group(2).replace(",", ""))) for m in MARKET_RE.finditer(s or "")]
+    return sorted(rows, key=lambda r: -r[1])[:10]
+
+
 def build_data(tv, orc, fee):
     today = datetime.now(timezone.utc).date()
     day, prev = today - timedelta(days=1), today - timedelta(days=2)
     fees = lambda stream: metric(fee.get(stream, {}), "fees_yesterday", "fees_day_before", "fees_pct_change")
     return {
         "day": day.strftime("%b %d"), "prev": prev.strftime("%b %d"), "long_day": day.strftime("%A, %B %d, %Y"),
+        "markets": parse_markets(tv.get("top_10_events_yesterday")),
         "metrics": {
             "Volume": metric(tv, "volume_yesterday", "volume_day_before", "volume_pct_change"),
             "Trades": metric(tv, "trades_yesterday", "trades_day_before", "trades_pct_change"),
@@ -113,7 +125,9 @@ def build_data(tv, orc, fee):
 
 # ============================== look ==============================
 DPI = 150
-W, H = 18, 10  # inches; the page is drawn in inch coordinates
+MARKETS_H = 3.8           # height of the "Top markets" card along the bottom
+LIFT = MARKETS_H + .2     # sections 1-3 sit this much higher than on the old 10-inch page
+W, H = 18, 10 + LIFT      # inches; the page is drawn in inch coordinates
 
 BG_DEEP, BG_GLOW, BG_TINT = "#070B16", "#17213F", "#1A1335"
 CARD, EDGE, TRACK = "#0E1528", "#1F2B4A", "#1A2440"
@@ -180,6 +194,14 @@ class Page:
 
     def width(self, t):
         return t.get_window_extent(self.r).width / DPI
+
+    def text_fit(self, x, y, s, max_w, *a, **kw):
+        """Text cut short with … so it is no wider than max_w inches."""
+        t = self.text(x, y, s, *a, **kw)
+        while self.width(t) > max_w and len(s) > 1:
+            s = s[:-1]
+            t.set_text(s.rstrip() + "…")
+        return t
 
     def pill(self, x, y, label, is_good, size=9.5, ha="left"):
         c = UP if is_good else DOWN
@@ -349,15 +371,57 @@ def section_moved(p, d, x0, y0, w, h):
                    ha="left" if ch >= 0 else "right", va="center")
 
 
+def section_markets(p, d, x0, y0, w, h):
+    """4. Yesterday's 10 biggest markets by volume, in two columns of 5 (1-5 left, 6-10 right)."""
+    mk, vol = d["markets"], d["metrics"]["Volume"][0]
+    p.card(x0, y0, w, h)
+    top = y0 + h
+    if not mk:
+        p.section_title(x0, top, 4, "Top markets", f"No market data for {d['day']} in the query result.", 200)
+        return
+    note = f"Biggest markets by volume on {d['day']}."
+    if vol:
+        note += (f" {mk[0][0]} brings {mk[0][1] / vol * 100:.1f}% of all volume;"
+                 f" the top {len(mk)} together {sum(v for _, v in mk) / vol * 100:.1f}%.")
+    p.section_title(x0, top, 4, "Top markets", note, 200)
+
+    gap = .6
+    col_w = (w - .6 - gap) / 2
+    biggest = mk[0][1] or 1  # all bars on one scale
+    yh = top - 1.35
+    p.ax.plot([x0 + .3 + col_w + gap / 2] * 2, [y0 + .3, yh + .1], color=TRACK, lw=1, zorder=1)
+    for col in range(2):
+        x = x0 + .3 + col * (col_w + gap)
+        c_val, c_share = x + col_w - 1.25, x + col_w
+        b0, b1 = x + 3.6, x + col_w - 2.25
+        p.text(c_val, yh, d["day"], 9, FAINT, ha="right", va="center")
+        p.text(c_share, yh, "share of volume", 9, FAINT, ha="right", va="center")
+        for i in range(5):
+            k = col * 5 + i
+            if k >= len(mk):
+                break
+            name, v = mk[k]
+            y = yh - .42 - i * .42
+            p.ax.plot([x, x + col_w], [y + .21, y + .21], color=TRACK, lw=1, zorder=1)
+            p.text(x + .22, y, str(k + 1), 11, FAINT, "semibold", ha="right", va="center")
+            p.text_fit(x + .42, y, name, 3.0, 12, TEXT, "semibold", va="center")
+            p.rbox(b0, y - .06, b1 - b0, .12, .06, fc=TRACK, z=2)
+            if v > 0:
+                p.bar(b0, b0 + (b1 - b0) * v / biggest, y, .12, ACCENT, z=3)
+            p.text(c_val, y, money(v), 12, TEXT, "semibold", ha="right", va="center")
+            p.text(c_share, y, f"{v / vol * 100:.1f}%" if vol else "–", 11, MUTED, ha="right", va="center")
+
+
 def render(d, path=OUT):
     p = Page(load_font())
     p.background()
-    day = p.text(.35, 9.42, d["day"], 27, TEXT, "bold")
-    vs = p.text(.35 + p.width(day) + .22, 9.42, f"vs  {d['prev']}", 27, MUTED, "medium")
-    p.text(vs.get_position()[0] + p.width(vs) + .35, 9.45, "World Daily Metrics", 14, FAINT, "medium")
-    section_activity(p, d, .3, 5.15, 11.0, 3.85)
-    section_fees(p, d, .3, .45, 11.0, 4.5)
-    section_moved(p, d, 11.5, .45, 6.2, 8.55)
+    day = p.text(.35, 9.42 + LIFT, d["day"], 27, TEXT, "bold")
+    vs = p.text(.35 + p.width(day) + .22, 9.42 + LIFT, f"vs  {d['prev']}", 27, MUTED, "medium")
+    p.text(vs.get_position()[0] + p.width(vs) + .35, 9.45 + LIFT, "World Daily Metrics", 14, FAINT, "medium")
+    section_activity(p, d, .3, 5.15 + LIFT, 11.0, 3.85)
+    section_fees(p, d, .3, .45 + LIFT, 11.0, 4.5)
+    section_moved(p, d, 11.5, .45 + LIFT, 6.2, 8.55)
+    section_markets(p, d, .3, .45, 17.4, MARKETS_H)
     p.text(.35, .2, f"All changes are vs {d['prev']}. In each activity tile, both days use the same scale.",
            9, FAINT, va="center")
     return p.save(path)
@@ -431,6 +495,9 @@ def main():
     print()
     for n, (now, before, ch) in d["metrics"].items():
         print(f"{n}: {fmt(n, now)} vs {fmt(n, before)} ({sign(ch)})")
+    print(f"Top markets: {len(d['markets'])}")
+    for k, (name, v) in enumerate(d["markets"], 1):
+        print(f"  {k}. {name}: {money(v)}")
 
     path = render(d)
     print(f"\nSaved {path}")
